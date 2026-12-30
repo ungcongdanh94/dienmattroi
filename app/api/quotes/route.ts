@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getQuotes, appendQuote, getQuoteSnapshot, updateQuote, type QuoteRecord, type QuoteListItem } from "@/lib/quotes-store";
+import { applyTracking, isQuoteStatus } from "@/lib/quote-status";
 import { mergeQuoteEdit } from "@/lib/quote-edit";
 import { verifySessionToken, ADMIN_COOKIE_NAME } from "@/lib/admin-auth";
 
@@ -90,4 +91,23 @@ export async function PUT(req: Request) {
   if (!updated) return NextResponse.json({ error: "Không tìm thấy báo giá này" }, { status: 404 });
   const { snapshot: _snapshot, ...rest } = updated;
   return NextResponse.json({ ...rest, hasSnapshot: !!_snapshot } satisfies QuoteListItem);
+}
+
+/** Cập nhật trạng thái / ghi chú theo dõi (chỉ quản trị) */
+export async function PATCH(req: Request) {
+  const store = await cookies();
+  if (!verifySessionToken(store.get(ADMIN_COOKIE_NAME)?.value)) {
+    return NextResponse.json({ error: "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại" }, { status: 401 });
+  }
+  const body = await req.json().catch(() => null);
+  const okStatus = body?.status === undefined || body.status === null || isQuoteStatus(body.status);
+  const okNote = body?.note === undefined || typeof body.note === "string";
+  if (typeof body?.id !== "string" || !okStatus || !okNote) {
+    return NextResponse.json({ error: "Dữ liệu không hợp lệ" }, { status: 400 });
+  }
+  const at = new Date().toISOString();
+  const updated = updateQuote(body.id, (q) => ({ ...q, tracking: applyTracking(q.tracking, { status: body.status, note: body.note }, at) }));
+  if (!updated) return NextResponse.json({ error: "Không tìm thấy báo giá này" }, { status: 404 });
+  const { snapshot, ...rest } = updated;
+  return NextResponse.json({ ...rest, hasSnapshot: !!snapshot } satisfies QuoteListItem);
 }
