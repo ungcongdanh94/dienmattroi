@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import type { QuoteExportData } from "./quote-export";
+import type { QuoteTracking } from "./quote-status";
 import { applyQuoteBackfill } from "./quote-backfills";
 
 /** ⚠️ Cùng lưu ý như catalog-store.ts / projects-store.ts: cần Railway Volume
@@ -11,6 +12,8 @@ export interface QuoteRecord {
   createdAt: string; // ISO date
   /** Lần sửa gần nhất trong /admin (nếu có) */
   updatedAt?: string;
+  /** Trạng thái theo dõi khách (chưa có = chưa cập nhật) */
+  tracking?: QuoteTracking;
   quoteCode: string;
   customerName: string;
   customerPhone: string;
