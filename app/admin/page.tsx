@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { PHASE_LABEL, type EquipmentCatalog, type PanelSpec, type InverterSpec, type BatterySpec } from "@/lib/catalog-types";
 import type { ProjectEntry } from "@/lib/projects-store";
 import type { QuoteListItem } from "@/lib/quotes-store";
 import type { QuoteExportData } from "@/lib/quote-export";
 import QuoteEditor from "@/components/QuoteEditor";
+import { StatusCell, TrackingDetails } from "@/components/QuoteTrackingRow";
+import { currentStatus, EXPIRE_DAYS, NO_STATUS_LABEL, QUOTE_STATUSES, type QuoteStatus } from "@/lib/quote-status";
 import { readExcelRows, parsePanelRows, parseInverterRows, parseBatteryRows, downloadTemplate } from "@/lib/excel-import";
 
 type ImportKind = "panels" | "inverters" | "batteries";
@@ -22,6 +24,11 @@ export default function AdminPage() {
   const [quotes, setQuotes] = useState<QuoteListItem[] | null>(null);
   const [reopening, setReopening] = useState<string | null>(null);
   const [editing, setEditing] = useState<QuoteListItem | null>(null);
+  const [statusFilter, setStatusFilter] = useState<QuoteStatus | "none" | "all">("all");
+  const [openNote, setOpenNote] = useState<string | null>(null);
+  const replaceQuote = (saved: QuoteListItem) => setQuotes((list) => (list ? list.map((q) => (q.id === saved.id ? saved : q)) : list));
+  const statusOf = (q: QuoteListItem) => currentStatus(q).status ?? "none";
+  const shownQuotes = (quotes ?? []).filter((q) => statusFilter === "all" || statusOf(q) === statusFilter);
   const [reopenWithPrices, setReopenWithPrices] = useState(true);
   const [importErrors, setImportErrors] = useState<Record<ImportKind, string[]>>({ panels: [], inverters: [], batteries: [] });
   const [importNotice, setImportNotice] = useState<Record<ImportKind, string>>({ panels: "", inverters: "", batteries: "" });
@@ -651,7 +658,7 @@ export default function AdminPage() {
         <div className="mt-10 rounded-2xl border border-line bg-white">
           <div className="border-b border-line px-5 py-3">
             <h2 className="font-display text-lg font-semibold text-navy">Lịch sử báo giá đã xuất</h2>
-            <p className="mt-1 text-xs text-ink/50">Tự động lưu mỗi khi khách/sale bấm xuất file ở trang tính toán. Bấm PDF / Excel ở cột "Xem lại" để mở lại báo giá, bấm <b>Sửa</b> để đổi thông tin khách, thiết bị, số lượng, đơn giá hoặc chiết khấu.</p>
+            <p className="mt-1 text-xs text-ink/50">Tự động lưu mỗi khi khách/sale bấm xuất file ở trang tính toán. Bấm PDF / Excel ở cột "Xem lại" để mở lại báo giá, bấm <b>Sửa</b> để đổi thông tin khách, thiết bị, số lượng, đơn giá hoặc chiết khấu. Báo giá quá {EXPIRE_DAYS} ngày chưa chốt sẽ tự chuyển sang "Không chốt"; chọn lại trạng thái để theo dõi tiếp.</p>
             <label className="mt-2 flex items-center gap-2 text-xs text-ink/60">
               <input type="checkbox" checked={reopenWithPrices} onChange={(e) => setReopenWithPrices(e.target.checked)} />
               Kèm đơn giá chi tiết từng hạng mục khi xem lại
@@ -662,37 +669,57 @@ export default function AdminPage() {
           ) : quotes.length === 0 ? (
             <div className="p-5 text-sm text-ink/50">Chưa có báo giá nào được xuất.</div>
           ) : (
-            <div className="overflow-x-auto">
+            <div>
+              <div className="flex flex-wrap gap-2 px-5 py-3" role="group" aria-label="Lọc theo trạng thái">
+                {([{ id: "all", label: "Tất cả" }, ...QUOTE_STATUSES, { id: "none", label: NO_STATUS_LABEL }] as { id: QuoteStatus | "none" | "all"; label: string }[]).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    aria-pressed={statusFilter === s.id}
+                    onClick={() => setStatusFilter(s.id)}
+                    className={`rounded-full border px-3 py-1.5 text-xs font-medium ${statusFilter === s.id ? "border-navy bg-navy text-white" : "border-line bg-white text-ink/70 hover:border-navy/40"}`}
+                  >
+                    {s.label} ({s.id === "all" ? quotes.length : quotes.filter((q) => statusOf(q) === s.id).length})
+                  </button>
+                ))}
+              </div>
+              {shownQuotes.length === 0 && <p className="px-5 pb-5 text-sm text-ink/50">Không có báo giá nào ở trạng thái này.</p>}
+              <div className={shownQuotes.length === 0 ? "hidden" : "overflow-x-auto"}>
               <table className="w-full text-sm">
                 <thead>
                   <tr className="text-left text-[13px] text-ink/50">
-                    <th className="px-5 py-2.5 font-medium">Thời gian</th>
-                    <th className="px-5 py-2.5 font-medium">Mã báo giá</th>
-                    <th className="px-5 py-2.5 font-medium">Khách hàng</th>
-                    <th className="px-5 py-2.5 font-medium">SĐT</th>
-                    <th className="px-5 py-2.5 font-medium">Hệ thống</th>
-                    <th className="px-5 py-2.5 text-right font-medium">Công suất</th>
-                    <th className="px-5 py-2.5 text-right font-medium">Tổng tiền</th>
-                    <th className="px-5 py-2.5 font-medium">Xuất</th>
-                    <th className="px-5 py-2.5 font-medium">Xem lại</th>
-                    <th className="px-5 py-2.5 font-medium"><span className="sr-only">Sửa</span></th>
+                    <th className="px-4 py-2.5 font-medium">Thời gian</th>
+                    <th className="px-4 py-2.5 font-medium">Mã báo giá</th>
+                    <th className="px-4 py-2.5 font-medium">Trạng thái</th>
+                    <th className="px-4 py-2.5 font-medium">Khách hàng</th>
+                    <th className="px-4 py-2.5 font-medium">Hệ thống</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Tổng tiền</th>
+                    <th className="px-4 py-2.5 font-medium">Xem lại</th>
+                    <th className="px-4 py-2.5 font-medium"><span className="sr-only">Sửa</span></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {quotes.map((q) => (
-                    <tr key={q.id} className="border-t border-line/70">
-                      <td className="px-5 py-2.5 text-ink/60">
+                  {shownQuotes.map((q) => (
+                    <Fragment key={q.id}>
+                    <tr className="border-t border-line/70">
+                      <td className="px-4 py-2.5 text-ink/60">
                         {new Date(q.createdAt).toLocaleString("vi-VN")}
                         {q.updatedAt && <span className="block text-[11px] text-energy">Đã sửa {new Date(q.updatedAt).toLocaleString("vi-VN")}</span>}
                       </td>
-                      <td className="px-5 py-2.5 font-mono text-xs">{q.quoteCode}</td>
-                      <td className="px-5 py-2.5">{q.customerName || "—"}</td>
-                      <td className="px-5 py-2.5">{q.customerPhone || "—"}</td>
-                      <td className="px-5 py-2.5">{q.systemType}</td>
-                      <td className="px-5 py-2.5 text-right font-mono">{q.pvSizeKwp} kWp</td>
-                      <td className="px-5 py-2.5 text-right font-mono">{q.totalPaymentVnd.toLocaleString("vi-VN")} đ</td>
-                      <td className="px-5 py-2.5 uppercase text-ink/50">{q.exportKind}</td>
-                      <td className="px-5 py-2.5">
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs">{q.quoteCode}</td>
+                      <td className="px-4 py-2.5">
+                        <StatusCell quote={q} open={openNote === q.id} onToggle={() => setOpenNote((id) => (id === q.id ? null : q.id))} onSaved={replaceQuote} />
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {q.customerName || "—"}
+                        {q.customerPhone && <span className="block text-xs text-ink/55">{q.customerPhone}</span>}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {q.systemType}
+                        <span className="block whitespace-nowrap font-mono text-xs text-ink/55">{q.pvSizeKwp} kWp</span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono">{q.totalPaymentVnd.toLocaleString("vi-VN")} đ</td>
+                      <td className="px-4 py-2.5">
                         {q.hasSnapshot ? (
                           <div className="flex gap-1.5">
                             {(["pdf", "xlsx"] as const).map((k) => (
@@ -711,7 +738,7 @@ export default function AdminPage() {
                           <span className="text-xs text-ink/35" title="Báo giá xuất trước khi có tính năng lưu chi tiết">Không có dữ liệu</span>
                         )}
                       </td>
-                      <td className="px-5 py-2.5">
+                      <td className="px-4 py-2.5">
                         <button
                           type="button"
                           onClick={() => setEditing(q)}
@@ -721,9 +748,18 @@ export default function AdminPage() {
                         </button>
                       </td>
                     </tr>
+                    {openNote === q.id && (
+                      <tr className="bg-surface">
+                        <td colSpan={8} className="px-5 py-4">
+                          <TrackingDetails quote={q} onSaved={replaceQuote} onClose={() => setOpenNote(null)} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </div>
@@ -735,7 +771,7 @@ export default function AdminPage() {
           catalog={catalog}
           onClose={() => setEditing(null)}
           onSaved={(saved) => {
-            setQuotes((list) => (list ? list.map((q) => (q.id === saved.id ? saved : q)) : list));
+            replaceQuote(saved);
             setEditing(null);
           }}
         />
