@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import type { QuoteExportData } from "./quote-export";
+import { applyQuoteBackfill } from "./quote-backfills";
 
 /** ⚠️ Cùng lưu ý như catalog-store.ts / projects-store.ts: cần Railway Volume
  * mount vào /app/data để lịch sử báo giá không bị mất khi deploy lại. */
@@ -35,7 +36,7 @@ export function getQuotes(): QuoteRecord[] {
     if (!fs.existsSync(QUOTES_PATH)) return [];
     const raw = fs.readFileSync(QUOTES_PATH, "utf-8");
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.map(applyQuoteBackfill) : [];
   } catch {
     return [];
   }
