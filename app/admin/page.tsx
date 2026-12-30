@@ -671,7 +671,7 @@ export default function AdminPage() {
           ) : (
             <div>
               <div className="flex flex-wrap gap-2 px-5 py-3" role="group" aria-label="Lọc theo trạng thái">
-                {([{ id: "all", label: "Tất cả" }, ...QUOTE_STATUSES, { id: "none", label: NO_STATUS_LABEL }] as { id: QuoteStatus | "none" | "all"; label: string }[]).map((s) => (
+                {([...QUOTE_STATUSES, { id: "none", label: NO_STATUS_LABEL }, { id: "all", label: "Tất cả" }] as { id: QuoteStatus | "none" | "all"; label: string }[]).map((s) => (
                   <button
                     key={s.id}
                     type="button"
