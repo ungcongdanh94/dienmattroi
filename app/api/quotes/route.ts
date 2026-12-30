@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { getQuotes, appendQuote, getQuoteSnapshot, type QuoteRecord, type QuoteListItem } from "@/lib/quotes-store";
+import { getQuotes, appendQuote, getQuoteSnapshot, updateQuote, type QuoteRecord, type QuoteListItem } from "@/lib/quotes-store";
+import { mergeQuoteEdit } from "@/lib/quote-edit";
 import { verifySessionToken, ADMIN_COOKIE_NAME } from "@/lib/admin-auth";
 
 export async function GET(req: Request) {
@@ -49,4 +50,44 @@ export async function POST(req: Request) {
 
   appendQuote(record);
   return NextResponse.json({ ok: true });
+}
+
+/** Sửa báo giá đã lưu (chỉ quản trị). Tổng tiền luôn được tính lại ở đây. */
+export async function PUT(req: Request) {
+  const store = await cookies();
+  if (!verifySessionToken(store.get(ADMIN_COOKIE_NAME)?.value)) {
+    return NextResponse.json({ error: "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại" }, { status: 401 });
+  }
+  const body = await req.json().catch(() => null);
+  const data = body?.data;
+  if (typeof body?.id !== "string" || !data || typeof data !== "object") {
+    return NextResponse.json({ error: "Dữ liệu không hợp lệ" }, { status: 400 });
+  }
+  const current = getQuotes().find((q) => q.id === body.id);
+  if (!current) return NextResponse.json({ error: "Không tìm thấy báo giá này" }, { status: 404 });
+
+  const snapshot = current.snapshot ? mergeQuoteEdit(current.snapshot, data) : undefined;
+  if (typeof snapshot === "string") return NextResponse.json({ error: snapshot }, { status: 400 });
+
+  const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+  const updated = updateQuote(body.id, (q) => ({
+    ...q,
+    updatedAt: new Date().toISOString(),
+    customerName: str(data.customerName, 200),
+    customerPhone: str(data.customerPhone, 40),
+    siteAddress: str(data.siteAddress, 300),
+    ...(snapshot
+      ? {
+          snapshot,
+          pvSizeKwp: snapshot.panel ? snapshot.totalKwp : q.pvSizeKwp,
+          panelBrand: snapshot.panel?.brand ?? q.panelBrand,
+          inverterBrand: snapshot.inverter.brand,
+          batteryBrand: snapshot.battery?.brand ?? null,
+          totalPaymentVnd: snapshot.totalPaymentVnd,
+        }
+      : {}),
+  }));
+  if (!updated) return NextResponse.json({ error: "Không tìm thấy báo giá này" }, { status: 404 });
+  const { snapshot: _snapshot, ...rest } = updated;
+  return NextResponse.json({ ...rest, hasSnapshot: !!_snapshot } satisfies QuoteListItem);
 }
