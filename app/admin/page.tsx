@@ -5,6 +5,7 @@ import { PHASE_LABEL, type EquipmentCatalog, type PanelSpec, type InverterSpec, 
 import type { ProjectEntry } from "@/lib/projects-store";
 import type { QuoteListItem } from "@/lib/quotes-store";
 import type { QuoteExportData } from "@/lib/quote-export";
+import QuoteEditor from "@/components/QuoteEditor";
 import { readExcelRows, parsePanelRows, parseInverterRows, parseBatteryRows, downloadTemplate } from "@/lib/excel-import";
 
 type ImportKind = "panels" | "inverters" | "batteries";
@@ -20,6 +21,7 @@ export default function AdminPage() {
   const [uploadingId, setUploadingId] = useState<string | null>(null);
   const [quotes, setQuotes] = useState<QuoteListItem[] | null>(null);
   const [reopening, setReopening] = useState<string | null>(null);
+  const [editing, setEditing] = useState<QuoteListItem | null>(null);
   const [reopenWithPrices, setReopenWithPrices] = useState(true);
   const [importErrors, setImportErrors] = useState<Record<ImportKind, string[]>>({ panels: [], inverters: [], batteries: [] });
   const [importNotice, setImportNotice] = useState<Record<ImportKind, string>>({ panels: "", inverters: "", batteries: "" });
@@ -649,7 +651,7 @@ export default function AdminPage() {
         <div className="mt-10 rounded-2xl border border-line bg-white">
           <div className="border-b border-line px-5 py-3">
             <h2 className="font-display text-lg font-semibold text-navy">Lịch sử báo giá đã xuất</h2>
-            <p className="mt-1 text-xs text-ink/50">Tự động lưu mỗi khi khách/sale bấm xuất file ở trang tính toán. Bấm PDF / Excel ở cột "Xem lại" để mở lại đúng nội dung báo giá lúc xuất.</p>
+            <p className="mt-1 text-xs text-ink/50">Tự động lưu mỗi khi khách/sale bấm xuất file ở trang tính toán. Bấm PDF / Excel ở cột "Xem lại" để mở lại báo giá, bấm <b>Sửa</b> để đổi thông tin khách, thiết bị, số lượng, đơn giá hoặc chiết khấu.</p>
             <label className="mt-2 flex items-center gap-2 text-xs text-ink/60">
               <input type="checkbox" checked={reopenWithPrices} onChange={(e) => setReopenWithPrices(e.target.checked)} />
               Kèm đơn giá chi tiết từng hạng mục khi xem lại
@@ -673,12 +675,16 @@ export default function AdminPage() {
                     <th className="px-5 py-2.5 text-right font-medium">Tổng tiền</th>
                     <th className="px-5 py-2.5 font-medium">Xuất</th>
                     <th className="px-5 py-2.5 font-medium">Xem lại</th>
+                    <th className="px-5 py-2.5 font-medium"><span className="sr-only">Sửa</span></th>
                   </tr>
                 </thead>
                 <tbody>
                   {quotes.map((q) => (
                     <tr key={q.id} className="border-t border-line/70">
-                      <td className="px-5 py-2.5 text-ink/60">{new Date(q.createdAt).toLocaleString("vi-VN")}</td>
+                      <td className="px-5 py-2.5 text-ink/60">
+                        {new Date(q.createdAt).toLocaleString("vi-VN")}
+                        {q.updatedAt && <span className="block text-[11px] text-energy">Đã sửa {new Date(q.updatedAt).toLocaleString("vi-VN")}</span>}
+                      </td>
                       <td className="px-5 py-2.5 font-mono text-xs">{q.quoteCode}</td>
                       <td className="px-5 py-2.5">{q.customerName || "—"}</td>
                       <td className="px-5 py-2.5">{q.customerPhone || "—"}</td>
@@ -705,6 +711,15 @@ export default function AdminPage() {
                           <span className="text-xs text-ink/35" title="Báo giá xuất trước khi có tính năng lưu chi tiết">Không có dữ liệu</span>
                         )}
                       </td>
+                      <td className="px-5 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditing(q)}
+                          className="rounded-md bg-navy px-3 py-1 text-xs font-semibold text-white hover:bg-navy/90"
+                        >
+                          Sửa
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -713,6 +728,18 @@ export default function AdminPage() {
           )}
         </div>
       </div>
+
+      {editing && (
+        <QuoteEditor
+          quote={editing}
+          catalog={catalog}
+          onClose={() => setEditing(null)}
+          onSaved={(saved) => {
+            setQuotes((list) => (list ? list.map((q) => (q.id === saved.id ? saved : q)) : list));
+            setEditing(null);
+          }}
+        />
+      )}
     </div>
   );
 }
