@@ -9,6 +9,8 @@ import { applyQuoteBackfill } from "./quote-backfills";
 export interface QuoteRecord {
   id: string;
   createdAt: string; // ISO date
+  /** Lần sửa gần nhất trong /admin (nếu có) */
+  updatedAt?: string;
   quoteCode: string;
   customerName: string;
   customerPhone: string;
@@ -48,6 +50,18 @@ export function appendQuote(record: QuoteRecord): void {
   list.unshift(record); // mới nhất lên đầu
   const trimmed = list.slice(0, MAX_RECORDS);
   fs.writeFileSync(QUOTES_PATH, JSON.stringify(trimmed, null, 2), "utf-8");
+}
+
+/** Sửa 1 báo giá theo id. Ghi qua file tạm rồi đổi tên để không hỏng dữ liệu nếu bị ngắt giữa chừng. */
+export function updateQuote(id: string, change: (q: QuoteRecord) => QuoteRecord): QuoteRecord | null {
+  const list = getQuotes();
+  const i = list.findIndex((q) => q.id === id);
+  if (i < 0) return null;
+  list[i] = change(list[i]);
+  const tmp = `${QUOTES_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), "utf-8");
+  fs.renameSync(tmp, QUOTES_PATH);
+  return list[i];
 }
 
 export function getQuoteSnapshot(id: string): QuoteExportData | null {
