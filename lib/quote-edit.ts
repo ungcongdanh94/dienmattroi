@@ -5,7 +5,18 @@
  * Bảng kê (items) là nguồn số lượng; phần "cấu hình thiết bị" và kWp được đồng bộ theo.
  */
 
-import { PHASE_LABEL, type BatterySpec, type InverterKind, type InverterSpec, type PanelSpec } from "./catalog-types";
+import {
+  findCabinetTier,
+  MOUNTING_FACTOR,
+  PHASE_LABEL,
+  type BatterySpec,
+  type InverterKind,
+  type InverterSpec,
+  type MountingType,
+  type OtherPricing,
+  type PanelSpec,
+  type Phase,
+} from "./catalog-types";
 import type { QuoteExportData } from "./quote-export";
 import { subtotal, totalAfterDiscount, type QuoteItem } from "./quote-financials";
 
@@ -31,14 +42,6 @@ export function recalcQuote(next: QuoteExportData, prev: QuoteExportData): Quote
     d.totalKwp = prev.panel && prev.panel.qty === d.panel.qty && prev.panel.wattage === d.panel.wattage
       ? prev.totalKwp
       : round1((d.panel.qty * d.panel.wattage) / 1000);
-    // Khung, nhân công, tủ điện đang ghi theo kWp cũ thì đổi theo; dòng đã sửa tay thì giữ nguyên
-    if (d.totalKwp !== prev.totalKwp) {
-      d.items = d.items.map((it) => {
-        if (it.unit === "kWp" && it.qty === prev.totalKwp) return { ...it, qty: d.totalKwp };
-        if (it.id === "ac_dc_cabinet") return { ...it, brandModel: it.brandModel.replace(`${prev.totalKwp} kWp`, `${d.totalKwp} kWp`) };
-        return it;
-      });
-    }
   }
 
   // Báo giá chỉ lưu trữ: 2 ô đầu ghi kWh / kW
@@ -89,7 +92,7 @@ export function applyInverter(d: QuoteExportData, i: InverterSpec): QuoteExportD
     brandModel: i.brand,
     unitPriceVnd: i.priceVnd,
     warranty: i.warranty,
-  }).map((it) => (it.id === "ac_dc_cabinet" ? { ...it, brandModel: it.brandModel.replace(d.inverter.phaseLabel, phaseLabel) } : it));
+  });
   return recalcQuote(
     { ...d, inverter: { ...d.inverter, brand: i.brand, kindLabel: KIND_LABEL[i.kind], phaseLabel, capacityKw: i.capacityKw, warranty: i.warranty }, items },
     d,
@@ -113,6 +116,77 @@ export function applyBattery(d: QuoteExportData, b: BatterySpec | null): QuoteEx
   if (old) items[items.indexOf(old)] = row;
   else items.splice(items.findIndex((it) => it.id === "inverter") + 1, 0, row);
   return recalcQuote({ ...d, battery: { brand: b.brand, moduleKwh: b.moduleKwh, qty: row.qty, warranty: b.warranty }, items }, d);
+}
+
+// ---------- tự tính theo bảng giá ----------
+
+export const MOUNTINGS = Object.keys(MOUNTING_FACTOR) as MountingType[];
+export const framePrice = (m: MountingType, op: OtherPricing) => (m === "ap_mai" ? op.framePerKwpApMai : op.framePerKwpGiaDoNghieng);
+export const quotePhase = (d: QuoteExportData): Phase =>
+  (Object.keys(PHASE_LABEL) as Phase[]).find((p) => PHASE_LABEL[p] === d.inverter.phaseLabel) ?? "1_pha";
+
+type AutoValues = Partial<Pick<QuoteItem, "qty" | "unitPriceVnd" | "brandModel">>;
+
+/** Giá trị "tự động" của 1 dòng — cùng công thức với trang tính toán. Trường nào không có nghĩa là không tự tính được. */
+export function autoValues(d: QuoteExportData, it: QuoteItem, op: OtherPricing): AutoValues {
+  if (!d.panel) return {};
+  const exactKwp = (d.panel.qty * d.panel.wattage) / 1000;
+  switch (it.id) {
+    case "frame": {
+      const m = MOUNTINGS.find((k) => MOUNTING_FACTOR[k].label === it.brandModel);
+      return { qty: d.totalKwp, ...(m ? { unitPriceVnd: framePrice(m, op) } : {}) };
+    }
+    case "dc_cable":
+      return { qty: Math.max(1, Math.round(exactKwp * op.dcCableMetersPerKwp)), unitPriceVnd: op.dcCablePerMeter };
+    case "ac_cable":
+      return { qty: Math.max(1, Math.round(exactKwp * op.acCableMetersPerKwp)), unitPriceVnd: op.acCablePerMeter };
+    case "ac_dc_cabinet": {
+      const tier = findCabinetTier(op.cabinetTiers, quotePhase(d), exactKwp);
+      return { ...(tier ? { unitPriceVnd: tier.priceVnd } : {}), brandModel: `${d.inverter.phaseLabel} · ${d.totalKwp} kWp` };
+    }
+    case "labor":
+      return { qty: d.totalKwp, unitPriceVnd: op.laborPerKwp };
+    case "shipping":
+      return { unitPriceVnd: op.shippingPerTrip };
+    default:
+      return {};
+  }
+}
+
+/** Trường nào của dòng đang để tự động */
+export interface RowAuto {
+  qty: boolean;
+  unitPriceVnd: boolean;
+  brandModel: boolean;
+  /** Mức tủ điện chọn tay */
+  tierId?: string;
+}
+export type AutoMap = Record<string, RowAuto>;
+
+/** Lúc mở báo giá: số nào trùng kết quả tự tính thì coi là tự động, còn lại giữ nguyên như đã báo khách. */
+export function detectAuto(d: QuoteExportData, op: OtherPricing): AutoMap {
+  return Object.fromEntries(
+    d.items.map((it) => {
+      const v = autoValues(d, it, op);
+      return [it.id, { qty: v.qty === it.qty, unitPriceVnd: v.unitPriceVnd === it.unitPriceVnd, brandModel: v.brandModel === it.brandModel }];
+    }),
+  );
+}
+
+/** Điền lại các trường đang để tự động rồi tính tổng. */
+export function fillAuto(d: QuoteExportData, auto: AutoMap, op: OtherPricing): QuoteExportData {
+  const items = d.items.map((it) => {
+    const a = auto[it.id];
+    if (!a) return it;
+    const v = autoValues(d, it, op);
+    return {
+      ...it,
+      qty: a.qty && v.qty !== undefined ? v.qty : it.qty,
+      unitPriceVnd: a.unitPriceVnd && v.unitPriceVnd !== undefined ? v.unitPriceVnd : it.unitPriceVnd,
+      brandModel: a.brandModel && v.brandModel !== undefined ? v.brandModel : it.brandModel,
+    };
+  });
+  return recalcQuote({ ...d, items }, d);
 }
 
 // ---------- kiểm tra dữ liệu ở server ----------
@@ -162,7 +236,7 @@ export function mergeQuoteEdit(saved: QuoteExportData, input: Partial<QuoteExpor
     offsetPercent: input.offsetPercent === null || input.offsetPercent === undefined ? null : round1(num(input.offsetPercent, 1000)),
     ecoNote: text(input.ecoNote, 2000) || undefined,
   };
-  // Màn hình sửa đã đổi số kWp ở các dòng liên quan; đây chỉ tính lại tổng và đồng bộ cấu hình.
+  // Màn hình sửa đã điền số ở từng dòng; đây chỉ tính lại tổng và đồng bộ cấu hình.
   const done = recalcQuote(merged, saved);
   const subtotalVnd = Math.round(subtotal(items));
   return { ...done, items, subtotalVnd, totalPaymentVnd: totalAfterDiscount(subtotalVnd, done.discountPercent) };
