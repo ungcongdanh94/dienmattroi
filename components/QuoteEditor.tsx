@@ -1,8 +1,23 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { PHASE_LABEL, type EquipmentCatalog } from "@/lib/catalog-types";
-import { applyBattery, applyInverter, applyPanel, estimatePayback, KIND_LABEL, recalcQuote } from "@/lib/quote-edit";
+import { MOUNTING_FACTOR, PHASE_LABEL, phaseGroup, type EquipmentCatalog } from "@/lib/catalog-types";
+import {
+  applyBattery,
+  applyInverter,
+  applyPanel,
+  autoValues,
+  detectAuto,
+  estimatePayback,
+  fillAuto,
+  framePrice,
+  KIND_LABEL,
+  MOUNTINGS,
+  quotePhase,
+  recalcQuote,
+  type AutoMap,
+  type RowAuto,
+} from "@/lib/quote-edit";
 import type { QuoteExportData } from "@/lib/quote-export";
 import { itemTotal, type QuoteItem } from "@/lib/quote-financials";
 import type { QuoteListItem } from "@/lib/quotes-store";
@@ -11,6 +26,10 @@ const vnd = (n: number) => `${Math.round(n).toLocaleString("vi-VN")} đ`;
 const FIELD = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm focus:border-navy focus:outline-none focus:ring-2 focus:ring-navy/10";
 /** Dòng thiết bị chính: tên lấy theo thiết bị đã chọn, không xoá trực tiếp trong bảng kê */
 const EQUIPMENT_IDS = ["panel", "inverter", "battery"];
+/** Dòng có cách tính theo bảng giá "Chi phí khác" */
+const PRICED_IDS = ["frame", "dc_cable", "ac_cable", "ac_dc_cabinet", "labor", "shipping"];
+const MANUAL: RowAuto = { qty: false, unitPriceVnd: false, brandModel: false };
+const AUTO: RowAuto = { qty: true, unitPriceVnd: true, brandModel: true };
 
 interface Props {
   quote: QuoteListItem;
@@ -21,7 +40,9 @@ interface Props {
 
 export default function QuoteEditor({ quote, catalog, onClose, onSaved }: Props) {
   const [base, setBase] = useState<QuoteExportData | null>(null);
-  const [data, setData] = useState<QuoteExportData | null>(null);
+  const [doc, setDoc] = useState<{ data: QuoteExportData; auto: AutoMap } | null>(null);
+  const data = doc?.data ?? null;
+  const op = catalog.otherPricing;
   const [customer, setCustomer] = useState({ customerName: quote.customerName, customerPhone: quote.customerPhone, siteAddress: quote.siteAddress });
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -36,9 +57,11 @@ export default function QuoteEditor({ quote, catalog, onClose, onSaved }: Props)
       })
       .then((d: QuoteExportData) => {
         setBase(d);
-        setData(d);
+        setDoc({ data: d, auto: detectAuto(d, catalog.otherPricing) });
       })
       .catch((e: Error) => setError(e.message));
+    // Chỉ tải 1 lần khi mở; bảng giá đã có sẵn từ trang quản trị
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quote.id, quote.hasSnapshot]);
 
   // Khoá cuộn trang nền khi đang mở
@@ -50,18 +73,43 @@ export default function QuoteEditor({ quote, catalog, onClose, onSaved }: Props)
     };
   }, []);
 
-  function change(fn: (d: QuoteExportData) => QuoteExportData) {
+  /** Áp 1 thay đổi, rồi điền lại các số đang để tự động. `rowAuto` đổi chế độ tự động của các dòng liên quan. */
+  function change(fn: (d: QuoteExportData) => QuoteExportData, rowAuto: Record<string, Partial<RowAuto>> = {}) {
     if (!base) return;
     setDirty(true);
-    setData((d) => {
-      if (!d) return d;
-      const next = recalcQuote(fn(d), d);
+    setDoc((cur) => {
+      if (!cur) return cur;
+      const d = cur.data;
+      const auto = { ...cur.auto };
+      for (const [id, patch] of Object.entries(rowAuto)) auto[id] = { ...(auto[id] ?? MANUAL), ...patch };
+      const next = fillAuto(recalcQuote(fn(d), d), auto, op);
       const moneyChanged = next.totalPaymentVnd !== d.totalPaymentVnd || next.savingsPerYearVnd !== d.savingsPerYearVnd;
-      return moneyChanged ? { ...next, paybackYears: estimatePayback(next, base) } : next;
+      return { auto, data: moneyChanged ? { ...next, paybackYears: estimatePayback(next, base) } : next };
     });
   }
-  const setItem = (id: string, patch: Partial<QuoteItem>) =>
-    change((d) => ({ ...d, items: d.items.map((it) => (it.id === id ? { ...it, ...patch } : it)) }));
+  /** Gõ tay vào ô nào thì ô đó thôi tự động */
+  const setItem = (id: string, patch: Partial<QuoteItem>) => {
+    const off: Partial<RowAuto> = {};
+    if ("qty" in patch) off.qty = false;
+    if ("unitPriceVnd" in patch) Object.assign(off, { unitPriceVnd: false, tierId: undefined });
+    if ("brandModel" in patch) off.brandModel = false;
+    change((d) => ({ ...d, items: d.items.map((it) => (it.id === id ? { ...it, ...patch } : it)) }), { [id]: off });
+  };
+  const resetField = (id: string, field: "qty" | "unitPriceVnd") => change((d) => d, { [id]: field === "qty" ? { qty: true } : { unitPriceVnd: true, tierId: undefined } });
+
+  /** Chọn cách tính ở danh sách của dòng chi phí */
+  function pickMode(it: QuoteItem, value: string) {
+    if (value === "manual") return change((d) => d, { [it.id]: { ...MANUAL, tierId: undefined } });
+    const mounting = MOUNTINGS.find((m) => m === value);
+    if (mounting) {
+      return change((d) => ({ ...d, items: d.items.map((x) => (x.id === it.id ? { ...x, brandModel: MOUNTING_FACTOR[mounting].label } : x)) }), { [it.id]: AUTO });
+    }
+    const tier = op.cabinetTiers.find((t) => t.id === value);
+    if (tier) {
+      return change((d) => ({ ...d, items: d.items.map((x) => (x.id === it.id ? { ...x, unitPriceVnd: tier.priceVnd } : x)) }), { [it.id]: { unitPriceVnd: false, tierId: tier.id } });
+    }
+    change((d) => d, { [it.id]: { ...AUTO, tierId: undefined } });
+  }
 
   function close() {
     if (!dirty || window.confirm("Bỏ các thay đổi chưa lưu?")) onClose();
@@ -140,120 +188,41 @@ export default function QuoteEditor({ quote, catalog, onClose, onSaved }: Props)
 
           {data && (
             <>
-              <Section title="Thiết bị" hint="Chọn thiết bị khác sẽ lấy theo giá và bảo hành trong bảng giá hiện tại.">
-                <div className="grid gap-3 sm:grid-cols-3">
-                  {data.panel && (
-                    <Labeled label="Tấm pin">
-                      <select
-                        className={FIELD}
-                        value=""
-                        onChange={(e) => {
-                          const p = catalog.panels.find((x) => x.id === e.target.value);
-                          if (p) change((d) => applyPanel(d, p));
-                        }}
-                      >
-                        <option value="">{`${data.panel.brand} ${data.panel.wattage}Wp`}</option>
-                        {catalog.panels.map((p) => (
-                          <option key={p.id} value={p.id}>{`${p.brand} ${p.wattage}Wp · ${vnd(p.priceVnd)}`}</option>
-                        ))}
-                      </select>
-                    </Labeled>
-                  )}
-                  <Labeled label="Inverter">
-                    <select
-                      className={FIELD}
-                      value=""
-                      onChange={(e) => {
-                        const i = catalog.inverters.find((x) => x.id === e.target.value);
-                        if (i) change((d) => applyInverter(d, i));
-                      }}
-                    >
-                      <option value="">{`${data.inverter.brand} ${data.inverter.capacityKw}kW ${data.inverter.phaseLabel} · ${data.inverter.kindLabel}`}</option>
-                      {[...new Set(catalog.inverters.map((i) => i.brand))].map((brand) => (
-                        <optgroup key={brand} label={brand}>
-                          {catalog.inverters
-                            .filter((i) => i.brand === brand)
-                            .map((i) => (
-                              <option key={i.id} value={i.id}>{`${i.brand} ${i.capacityKw}kW ${PHASE_LABEL[i.phase]} · ${KIND_LABEL[i.kind]} · ${vnd(i.priceVnd)}`}</option>
-                            ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </Labeled>
-                  <Labeled label="Pin lưu trữ">
-                    <select
-                      className={FIELD}
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value === "none") change((d) => applyBattery(d, null));
-                        const b = catalog.batteries.find((x) => x.id === e.target.value);
-                        if (b) change((d) => applyBattery(d, b));
-                      }}
-                    >
-                      <option value="">{data.battery ? `${data.battery.brand} ${data.battery.moduleKwh}kWh` : "Không có pin"}</option>
-                      {data.battery && data.panel && <option value="none">Bỏ pin lưu trữ</option>}
-                      {catalog.batteries.map((b) => (
-                        <option key={b.id} value={b.id}>{`${b.brand} ${b.moduleKwh}kWh · ${vnd(b.priceVnd)}`}</option>
-                      ))}
-                    </select>
-                  </Labeled>
-                </div>
-              </Section>
-
-              <Section title="Bảng kê vật tư" hint={data.panel ? `Công suất: ${data.totalKwp.toLocaleString("vi-VN")} kWp. Đổi số tấm pin thì khung, nhân công tự đổi theo.` : undefined}>
+              <Section
+                title="Bảng kê vật tư"
+                hint={`${data.panel ? `Công suất: ${data.totalKwp.toLocaleString("vi-VN")} kWp. ` : ""}Chọn trong danh sách thì số tự nhảy theo bảng giá hiện tại. Muốn số khác, gõ thẳng vào ô.`}
+              >
                 <div className="space-y-2">
-                  {data.items.map((it) => {
-                    const fixed = EQUIPMENT_IDS.includes(it.id);
-                    return (
-                      <div key={it.id} className="rounded-xl border border-line p-3">
-                        <div className="flex items-start gap-2">
-                          {fixed ? (
-                            <p className="flex-1 py-1 text-sm font-semibold text-navy">
-                              {it.label} <span className="font-normal text-ink/50">{it.brandModel}</span>
-                            </p>
-                          ) : (
-                            <div className="grid flex-1 gap-2 sm:grid-cols-2">
-                              <input aria-label="Tên hạng mục" placeholder="Tên hạng mục" className={FIELD} value={it.label} onChange={(e) => setItem(it.id, { label: e.target.value })} />
-                              <input aria-label={`Ghi chú ${it.label}`} placeholder="Hãng / ghi chú" className={FIELD} value={it.brandModel === "-" ? "" : it.brandModel} onChange={(e) => setItem(it.id, { brandModel: e.target.value })} />
-                            </div>
-                          )}
-                          {!fixed && (
-                            <button
-                              type="button"
-                              onClick={() => change((d) => ({ ...d, items: d.items.filter((x) => x.id !== it.id) }))}
-                              className="px-2 py-2 text-xs font-medium text-red-600 hover:underline"
-                            >
-                              Xoá
-                            </button>
-                          )}
-                        </div>
-                        <div className="mt-2 grid grid-cols-[1fr_auto_1.4fr] items-end gap-2 sm:grid-cols-[120px_80px_180px_1fr]">
-                          <Labeled label="Số lượng">
-                            <NumberField label={`Số lượng ${it.label}`} value={it.qty} onChange={(qty) => setItem(it.id, { qty })} />
-                          </Labeled>
-                          {fixed ? (
-                            <span className="pb-2.5 text-sm text-ink/60">{it.unit}</span>
-                          ) : (
-                            <input aria-label={`Đơn vị ${it.label}`} className={`${FIELD} w-16`} value={it.unit} onChange={(e) => setItem(it.id, { unit: e.target.value })} />
-                          )}
-                          <Labeled label="Đơn giá (đ)">
-                            <NumberField label={`Đơn giá ${it.label}`} money value={it.unitPriceVnd} onChange={(unitPriceVnd) => setItem(it.id, { unitPriceVnd })} />
-                          </Labeled>
-                          <p className="col-span-3 text-right font-mono text-sm text-navy sm:col-span-1 sm:pb-2">{vnd(itemTotal(it))}</p>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {data.items.map((it) => (
+                    <ItemRow
+                      key={it.id}
+                      it={it}
+                      data={data}
+                      catalog={catalog}
+                      auto={doc?.auto[it.id] ?? MANUAL}
+                      change={change}
+                      setItem={setItem}
+                      resetField={resetField}
+                      pickMode={pickMode}
+                    />
+                  ))}
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    change((d) => ({ ...d, items: [...d.items, { id: `extra-${Date.now()}`, label: "", brandModel: "-", qty: 1, unit: "bộ", unitPriceVnd: 0 }] }))
-                  }
-                  className="mt-3 text-sm font-semibold text-solarblue hover:underline"
-                >
-                  + Thêm hạng mục
-                </button>
+                <div className="mt-3 flex flex-wrap items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      change((d) => ({ ...d, items: [...d.items, { id: `extra-${Date.now()}`, label: "", brandModel: "-", qty: 1, unit: "bộ", unitPriceVnd: 0 }] }))
+                    }
+                    className="text-sm font-semibold text-solarblue hover:underline"
+                  >
+                    + Thêm hạng mục
+                  </button>
+                  {!data.battery && (
+                    <div className="w-60">
+                      <BatterySelect data={data} catalog={catalog} change={change} placeholder="+ Thêm pin lưu trữ" />
+                    </div>
+                  )}
+                </div>
               </Section>
 
               <Section title="Hiệu quả kinh tế">
@@ -317,6 +286,211 @@ export default function QuoteEditor({ quote, catalog, onClose, onSaved }: Props)
         </div>
       </div>
     </div>
+  );
+}
+
+type Change = (fn: (d: QuoteExportData) => QuoteExportData) => void;
+
+function BatterySelect({ data, catalog, change, placeholder }: { data: QuoteExportData; catalog: EquipmentCatalog; change: Change; placeholder?: string }) {
+  const b = data.battery;
+  const current = b && catalog.batteries.find((x) => x.brand === b.brand && x.moduleKwh === b.moduleKwh);
+  return (
+    <select
+      aria-label="Chọn pin lưu trữ"
+      className={FIELD}
+      value={current ? current.id : ""}
+      onChange={(e) => {
+        if (e.target.value === "none") return change((d) => applyBattery(d, null));
+        const next = catalog.batteries.find((x) => x.id === e.target.value);
+        if (next) change((d) => applyBattery(d, next));
+      }}
+    >
+      {!current && <option value="">{b ? `${b.brand} ${b.moduleKwh}kWh (không có trong bảng giá)` : placeholder}</option>}
+      {catalog.batteries.map((x) => (
+        <option key={x.id} value={x.id}>{`${x.brand} ${x.moduleKwh}kWh · ${vnd(x.priceVnd)}`}</option>
+      ))}
+      {b && data.panel && <option value="none">Bỏ pin lưu trữ</option>}
+    </select>
+  );
+}
+
+/** Danh sách chọn của từng dòng: thiết bị hoặc cách tính chi phí */
+function RowSelect({ it, data, catalog, auto, change, pickMode }: { it: QuoteItem; data: QuoteExportData; catalog: EquipmentCatalog; auto: RowAuto; change: Change; pickMode: (it: QuoteItem, v: string) => void }) {
+  const op = catalog.otherPricing;
+  if (it.id === "battery") return <BatterySelect data={data} catalog={catalog} change={change} />;
+  if (it.id === "panel" && data.panel) {
+    const p = data.panel;
+    const current = catalog.panels.find((x) => x.brand === p.brand && x.wattage === p.wattage);
+    return (
+      <select
+        aria-label="Chọn tấm pin"
+        className={FIELD}
+        value={current ? current.id : ""}
+        onChange={(e) => {
+          const next = catalog.panels.find((x) => x.id === e.target.value);
+          if (next) change((d) => applyPanel(d, next));
+        }}
+      >
+        {!current && <option value="">{`${p.brand} ${p.wattage}Wp (không có trong bảng giá)`}</option>}
+        {catalog.panels.map((x) => (
+          <option key={x.id} value={x.id}>{`${x.brand} ${x.wattage}Wp · ${vnd(x.priceVnd)}`}</option>
+        ))}
+      </select>
+    );
+  }
+  if (it.id === "inverter") {
+    const current = findInverter(data, catalog);
+    const v = data.inverter;
+    return (
+      <select
+        aria-label="Chọn inverter"
+        className={FIELD}
+        value={current ? current.id : ""}
+        onChange={(e) => {
+          const next = catalog.inverters.find((x) => x.id === e.target.value);
+          if (next) change((d) => applyInverter(d, next));
+        }}
+      >
+        {!current && <option value="">{`${v.brand} ${v.capacityKw}kW ${v.phaseLabel} · ${v.kindLabel} (không có trong bảng giá)`}</option>}
+        {[...new Set(catalog.inverters.map((x) => x.brand))].map((brand) => (
+          <optgroup key={brand} label={brand}>
+            {catalog.inverters
+              .filter((x) => x.brand === brand)
+              .map((x) => (
+                <option key={x.id} value={x.id}>{`${x.brand} ${x.capacityKw}kW ${PHASE_LABEL[x.phase]} · ${KIND_LABEL[x.kind]} · ${vnd(x.priceVnd)}`}</option>
+              ))}
+          </optgroup>
+        ))}
+      </select>
+    );
+  }
+
+  const v = autoValues(data, it, op);
+  const isAuto = (v.qty === undefined || auto.qty) && v.unitPriceVnd !== undefined && auto.unitPriceVnd;
+  const mounting = MOUNTINGS.find((m) => MOUNTING_FACTOR[m].label === it.brandModel);
+  const value = it.id === "frame" ? (isAuto && mounting ? mounting : "manual") : isAuto ? "auto" : (auto.tierId ?? "manual");
+  const group = phaseGroup(quotePhase(data));
+  return (
+    <select aria-label={`Cách tính ${it.label}`} className={FIELD} value={value} onChange={(e) => pickMode(it, e.target.value)}>
+      {it.id === "frame" && MOUNTINGS.map((m) => <option key={m} value={m}>{`${MOUNTING_FACTOR[m].label} · ${vnd(framePrice(m, op))}/kWp`}</option>)}
+      {it.id === "dc_cable" && <option value="auto">{`Tự động: ${op.dcCableMetersPerKwp} m/kWp · ${vnd(op.dcCablePerMeter)}/m`}</option>}
+      {it.id === "ac_cable" && <option value="auto">{`Tự động: ${op.acCableMetersPerKwp} m/kWp · ${vnd(op.acCablePerMeter)}/m`}</option>}
+      {it.id === "labor" && <option value="auto">{`Tự động: ${vnd(op.laborPerKwp)}/kWp`}</option>}
+      {it.id === "shipping" && <option value="auto">{`Tự động: ${vnd(op.shippingPerTrip)}/chuyến`}</option>}
+      {it.id === "ac_dc_cabinet" && (
+        <>
+          <option value="auto">Tự động theo pha và công suất</option>
+          {op.cabinetTiers.filter((t) => t.phase === group || t.id === auto.tierId).map((t) => (
+            <option key={t.id} value={t.id}>{`${t.phase === "1_pha" ? "1 pha" : "3 pha"} ${t.minKwp}-${t.maxKwp} kWp · ${vnd(t.priceVnd)}`}</option>
+          ))}
+        </>
+      )}
+      <option value="manual">Tự nhập</option>
+    </select>
+  );
+}
+
+const findInverter = (d: QuoteExportData, catalog: EquipmentCatalog) =>
+  catalog.inverters.find(
+    (x) =>
+      x.brand === d.inverter.brand &&
+      x.capacityKw === d.inverter.capacityKw &&
+      PHASE_LABEL[x.phase] === d.inverter.phaseLabel &&
+      KIND_LABEL[x.kind] === d.inverter.kindLabel,
+  );
+
+/** Giá thiết bị trong bảng giá hiện tại (nếu còn bán) */
+function catalogPrice(it: QuoteItem, d: QuoteExportData, catalog: EquipmentCatalog): number | undefined {
+  if (it.id === "panel") return catalog.panels.find((x) => x.brand === d.panel?.brand && x.wattage === d.panel?.wattage)?.priceVnd;
+  if (it.id === "inverter") return findInverter(d, catalog)?.priceVnd;
+  if (it.id === "battery") return catalog.batteries.find((x) => x.brand === d.battery?.brand && x.moduleKwh === d.battery?.moduleKwh)?.priceVnd;
+  return undefined;
+}
+
+interface RowProps {
+  it: QuoteItem;
+  data: QuoteExportData;
+  catalog: EquipmentCatalog;
+  auto: RowAuto;
+  change: Change;
+  setItem: (id: string, patch: Partial<QuoteItem>) => void;
+  resetField: (id: string, field: "qty" | "unitPriceVnd") => void;
+  pickMode: (it: QuoteItem, v: string) => void;
+}
+
+function ItemRow({ it, data, catalog, auto, change, setItem, resetField, pickMode }: RowProps) {
+  const equipment = EQUIPMENT_IDS.includes(it.id);
+  const priced = PRICED_IDS.includes(it.id) && !!data.panel;
+  const v = autoValues(data, it, catalog.otherPricing);
+  const listPrice = equipment ? catalogPrice(it, data, catalog) : v.unitPriceVnd;
+  const show = (n: number) => n.toLocaleString("vi-VN");
+  return (
+    <div className="rounded-xl border border-line p-3">
+      <div className="flex items-start gap-2">
+        <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
+          {equipment ? (
+            <p className="py-2 text-sm font-semibold text-navy">{it.label}</p>
+          ) : (
+            <input aria-label="Tên hạng mục" placeholder="Tên hạng mục" className={`${FIELD} font-semibold text-navy`} value={it.label} onChange={(e) => setItem(it.id, { label: e.target.value })} />
+          )}
+          {(equipment || priced) && <RowSelect it={it} data={data} catalog={catalog} auto={auto} change={change} pickMode={pickMode} />}
+          {!equipment && (
+            <input
+              aria-label={`Ghi chú ${it.label}`}
+              placeholder="Hãng / ghi chú in trên báo giá"
+              className={`${FIELD} ${priced ? "sm:col-span-2" : ""}`}
+              value={it.brandModel === "-" ? "" : it.brandModel}
+              onChange={(e) => setItem(it.id, { brandModel: e.target.value })}
+            />
+          )}
+        </div>
+        {!equipment && (
+          <button type="button" onClick={() => change((d) => ({ ...d, items: d.items.filter((x) => x.id !== it.id) }))} className="px-2 py-2 text-xs font-medium text-red-600 hover:underline">
+            Xoá
+          </button>
+        )}
+      </div>
+      <div className="mt-2 grid grid-cols-[minmax(0,1fr)_4rem_minmax(0,1.5fr)] items-start gap-2 sm:grid-cols-[120px_80px_180px_1fr]">
+        <div>
+          <Labeled label="Số lượng">
+            <NumberField label={`Số lượng ${it.label}`} value={it.qty} onChange={(qty) => setItem(it.id, { qty })} />
+          </Labeled>
+          {v.qty !== undefined && (auto.qty ? <AutoTag /> : <ResetLink onClick={() => resetField(it.id, "qty")}>{`Tự tính: ${show(v.qty)}`}</ResetLink>)}
+        </div>
+        {equipment ? (
+          <span className="pt-7 text-sm text-ink/60">{it.unit}</span>
+        ) : (
+          <input aria-label={`Đơn vị ${it.label}`} className={`${FIELD} mt-5`} value={it.unit} onChange={(e) => setItem(it.id, { unit: e.target.value })} />
+        )}
+        <div>
+          <Labeled label="Đơn giá (đ)">
+            <NumberField label={`Đơn giá ${it.label}`} money value={it.unitPriceVnd} onChange={(unitPriceVnd) => setItem(it.id, { unitPriceVnd })} />
+          </Labeled>
+          {/* Giá 0 = chưa nhập trong bảng giá, không gợi ý */}
+          {!!listPrice &&
+            (equipment ? (
+              listPrice !== it.unitPriceVnd && <ResetLink onClick={() => setItem(it.id, { unitPriceVnd: listPrice })}>{`Bảng giá: ${show(listPrice)}`}</ResetLink>
+            ) : auto.unitPriceVnd ? (
+              <AutoTag />
+            ) : (
+              <ResetLink onClick={() => resetField(it.id, "unitPriceVnd")}>{`Bảng giá: ${show(listPrice)}`}</ResetLink>
+            ))}
+        </div>
+        <p className="col-span-3 text-right font-mono text-sm text-navy sm:col-span-1 sm:pt-7">{vnd(itemTotal(it))}</p>
+      </div>
+    </div>
+  );
+}
+
+function AutoTag() {
+  return <p className="mt-1 text-right text-[11px] text-[#17714A]">Tự động</p>;
+}
+
+function ResetLink({ onClick, children }: { onClick: () => void; children: string }) {
+  return (
+    <button type="button" onClick={onClick} title="Bấm để dùng số này" className="mt-1 block w-full py-0.5 text-right text-[11px] font-medium text-solarblue underline">
+      {`↻ ${children}`}
+    </button>
   );
 }
 
